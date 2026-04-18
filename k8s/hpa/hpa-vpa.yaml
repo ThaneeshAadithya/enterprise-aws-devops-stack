@@ -1,0 +1,131 @@
+# ─────────────────────────────────────────────
+# HPA + VPA — Pod Autoscaling
+# HPA: scale replicas on traffic
+# VPA: right-size CPU/memory requests
+# ─────────────────────────────────────────────
+
+# ── 1. HPA with custom metrics (RPS via Prometheus adapter) ──────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: order-service
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: order-service
+  minReplicas: 5
+  maxReplicas: 100
+
+  metrics:
+    # Scale on CPU — basic signal
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60    # scale at 60% CPU avg
+
+    # Scale on RPS — true load signal (requires prometheus-adapter)
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "100"       # 1 pod per 100 RPS
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30    # react fast to traffic spikes
+      policies:
+        - type: Percent
+          value: 100                    # double replicas at once if needed
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300   # slow scale-down (5 min window)
+      policies:
+        - type: Percent
+          value: 10                     # remove 10% at a time
+          periodSeconds: 60
+
+---
+# ── 2. HPA for payment-service (conservative scaling) ─────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: payment-service
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: payment-service
+  minReplicas: 8         # never below 8 — payment is critical
+  maxReplicas: 60
+
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50    # more conservative threshold
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0     # scale up instantly
+    scaleDown:
+      stabilizationWindowSeconds: 600   # 10-min cool-down for payment
+
+---
+# ── 3. VPA — right-size resource requests ─────────────────────────────
+# VPA in Recommendation mode (doesn't restart pods; just advises)
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: user-service-vpa
+  namespace: production
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: user-service
+  updatePolicy:
+    updateMode: "Off"    # "Off" = recommendation only; "Auto" = auto-apply
+  resourcePolicy:
+    containerPolicies:
+      - containerName: user-service
+        minAllowed:
+          cpu: 50m
+          memory: 64Mi
+        maxAllowed:
+          cpu: "4"
+          memory: 4Gi
+        controlledResources: ["cpu", "memory"]
+
+---
+# ── 4. PodDisruptionBudget — safe scale-down ──────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: order-service-pdb
+  namespace: production
+spec:
+  minAvailable: "70%"    # at least 70% of pods must stay up during disruption
+  selector:
+    matchLabels:
+      app: order-service
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: payment-service-pdb
+  namespace: production
+spec:
+  minAvailable: 6        # at least 6 payment pods always available
+  selector:
+    matchLabels:
+      app: payment-service

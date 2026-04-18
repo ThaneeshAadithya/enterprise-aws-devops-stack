@@ -1,0 +1,32 @@
+# ─────────────────────────────────────────────
+# FinOps — Cost Optimization at Scale
+# Tag enforcement + Spot strategy + savings
+# ─────────────────────────────────────────────
+
+# ── AWS Organizations SCP — deny resource creation without tags ───────
+# Save this as an SCP in your AWS Organization
+SCP_POLICY = {
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RequireMandatoryTags",
+      "Effect": "Deny",
+      "Action": [
+        "ec2:RunInstances",
+        "rds:CreateDBInstance",
+        "rds:CreateDBCluster",
+        "eks:CreateCluster",
+        "elasticache:CreateCacheCluster"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:RequestTag/cost-center": "true",
+          "aws:RequestTag/team": "true",
+          "aws:RequestTag/env": "true",
+          "aws:RequestTag/service": "true"
+        }
+      }
+    }
+  ]
+}

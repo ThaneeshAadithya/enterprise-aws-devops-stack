@@ -1,0 +1,137 @@
+# ─────────────────────────────────────────────
+# Istio Service Mesh Configs
+# mTLS, traffic management, circuit breaking
+# ─────────────────────────────────────────────
+
+# ── 1. PeerAuthentication — enforce mTLS cluster-wide ────────────────
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system   # applies to ALL namespaces
+spec:
+  mtls:
+    mode: STRICT    # reject all plaintext traffic between services
+
+---
+# ── 2. AuthorizationPolicy — zero-trust service-to-service ───────────
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: payment-service-authz
+  namespace: production
+spec:
+  selector:
+    matchLabels:
+      app: payment-service
+  action: ALLOW
+  rules:
+    # Only order-service and api-gateway can call payment-service
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/production/sa/order-service"
+              - "cluster.local/ns/production/sa/api-gateway"
+      to:
+        - operation:
+            methods: ["POST"]
+            paths: ["/api/v1/payments*"]
+
+---
+# ── 3. VirtualService — canary traffic splitting ──────────────────────
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: user-service
+  namespace: production
+spec:
+  hosts:
+    - user-service
+  http:
+    - name: primary
+      route:
+        - destination:
+            host: user-service-stable
+            port:
+              number: 8080
+          weight: 95
+        - destination:
+            host: user-service-canary
+            port:
+              number: 8080
+          weight: 5    # 5% to canary during rollout
+
+---
+# ── 4. DestinationRule — circuit breaker + connection pool ────────────
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: order-service
+  namespace: production
+spec:
+  host: order-service
+  trafficPolicy:
+    connectionPool:
+      http:
+        http1MaxPendingRequests: 100
+        http2MaxRequests: 1000
+        maxRequestsPerConnection: 10
+    outlierDetection:
+      # Circuit breaker: eject host if 5 errors in 1 minute
+      consecutive5xxErrors: 5
+      interval: 60s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50    # never eject more than 50% of hosts
+    loadBalancer:
+      simple: LEAST_CONN
+
+---
+# ── 5. Retry policy for idempotent services ───────────────────────────
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: inventory-service
+  namespace: production
+spec:
+  hosts:
+    - inventory-service
+  http:
+    - timeout: 10s
+      retries:
+        attempts: 3
+        perTryTimeout: 3s
+        retryOn: "5xx,reset,connect-failure,retriable-4xx"
+      route:
+        - destination:
+            host: inventory-service
+            port:
+              number: 8080
+
+---
+# ── 6. Ingress Gateway ────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1alpha3
+kind: Gateway
+metadata:
+  name: main-gateway
+  namespace: istio-system
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 443
+        name: https
+        protocol: HTTPS
+      tls:
+        mode: SIMPLE
+        credentialName: app-tls-cert    # from cert-manager
+      hosts:
+        - "api.mycompany.com"
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      tls:
+        httpsRedirect: true             # force HTTPS
+      hosts:
+        - "api.mycompany.com"

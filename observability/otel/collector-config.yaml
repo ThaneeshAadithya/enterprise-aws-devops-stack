@@ -1,0 +1,139 @@
+# ─────────────────────────────────────────────
+# OpenTelemetry Collector — DaemonSet + Gateway
+# Tail sampling: 100% errors + slow, 1% rest
+# ─────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: observability
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      # Collect host metrics from every node
+      hostmetrics:
+        collection_interval: 30s
+        scrapers:
+          cpu:
+          memory:
+          disk:
+          network:
+          load:
+      # Kubernetes pod metrics
+      kubeletstats:
+        collection_interval: 30s
+        auth_type: serviceAccount
+        endpoint: "${K8S_NODE_IP}:10250"
+        insecure_skip_verify: true
+
+    processors:
+      # Add k8s metadata to every span/metric/log
+      k8sattributes:
+        auth_type: serviceAccount
+        passthrough: false
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.deployment.name
+            - k8s.namespace.name
+            - k8s.node.name
+            - k8s.container.name
+          labels:
+            - tag_name: app
+              key: app
+              from: pod
+            - tag_name: version
+              key: version
+              from: pod
+
+      # Tail-based sampling — smart: keep all errors and slow traces
+      tail_sampling:
+        decision_wait: 10s
+        num_traces: 100000
+        expected_new_traces_per_sec: 1000
+        policies:
+          # Always keep error traces
+          - name: errors
+            type: status_code
+            status_code: { status_codes: [ERROR] }
+          # Always keep slow traces (> 2 seconds)
+          - name: slow-traces
+            type: latency
+            latency: { threshold_ms: 2000 }
+          # Sample 1% of everything else
+          - name: probabilistic-1pct
+            type: probabilistic
+            probabilistic: { sampling_percentage: 1 }
+
+      batch:
+        send_batch_size: 1000
+        timeout: 5s
+
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 512
+        spike_limit_mib: 128
+
+      resource:
+        attributes:
+          - action: insert
+            key: deployment.environment
+            value: "${DEPLOYMENT_ENV}"
+          - action: insert
+            key: service.cluster
+            value: "${CLUSTER_NAME}"
+
+    exporters:
+      # Traces → Grafana Tempo
+      otlp/tempo:
+        endpoint: tempo.observability.svc:4317
+        tls:
+          insecure: true
+
+      # Metrics → Grafana Mimir (long-term storage)
+      prometheusremotewrite:
+        endpoint: http://mimir.observability.svc:9009/api/v1/push
+        resource_to_telemetry_conversion:
+          enabled: true
+
+      # Logs → Grafana Loki
+      loki:
+        endpoint: http://loki.observability.svc:3100/loki/api/v1/push
+        labels:
+          attributes:
+            service.name: "service"
+            k8s.namespace.name: "namespace"
+            k8s.pod.name: "pod"
+
+      # Also send to AWS X-Ray for AWS-native tracing
+      awsxray:
+        region: us-east-1
+        indexed_attributes:
+          - aws.operation
+          - http.url
+          - service.name
+
+    service:
+      telemetry:
+        logs:
+          level: warn
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, tail_sampling, batch]
+          exporters: [otlp/tempo, awsxray]
+        metrics:
+          receivers: [otlp, hostmetrics, kubeletstats]
+          processors: [memory_limiter, k8sattributes, batch, resource]
+          exporters: [prometheusremotewrite]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [loki]

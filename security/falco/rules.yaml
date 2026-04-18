@@ -1,0 +1,121 @@
+# ─────────────────────────────────────────────
+# Falco Runtime Security Rules
+# Detect container intrusions at syscall level
+# ─────────────────────────────────────────────
+
+customRules:
+  production-rules.yaml: |-
+
+    # ── 1. Shell spawned inside a container (unusual in prod) ────────
+    - rule: Shell Spawned in Container
+      desc: A shell was spawned inside a running container — possible intrusion
+      condition: >
+        spawned_process
+        and container
+        and proc.name in (shell_binaries)
+        and not proc.pname in (allowed_parent_processes)
+        and not container.image.repository in (allowed_shell_images)
+      output: >
+        Shell spawned in container
+        (user=%user.name user_loginuid=%user.loginuid
+         container=%container.name image=%container.image.repository
+         shell=%proc.name parent=%proc.pname cmdline=%proc.cmdline)
+      priority: WARNING
+      tags: [container, shell, intrusion]
+
+    # ── 2. Write to /etc inside a running container ───────────────────
+    - rule: Write to /etc in Container
+      desc: Unexpected write to /etc — possible credential tampering
+      condition: >
+        open_write
+        and container
+        and fd.name startswith /etc
+        and not proc.name in (known_etc_writers)
+      output: >
+        File opened for writing in /etc in container
+        (user=%user.name container=%container.name
+         file=%fd.name image=%container.image.repository)
+      priority: ERROR
+      tags: [container, filesystem]
+
+    # ── 3. Outbound network connection from sensitive service ─────────
+    - rule: Unexpected Outbound Connection from Payment Service
+      desc: payment-service made unexpected outbound connection
+      condition: >
+        outbound
+        and container.name = "payment-service"
+        and not fd.sip.name in (allowed_payment_egress)
+        and not fd.sport in (443, 5432, 6379)
+      output: >
+        Unexpected outbound connection from payment-service
+        (src=%fd.sip:%fd.sport dest=%fd.cip:%fd.cport
+         container=%container.name)
+      priority: CRITICAL
+      tags: [network, payment, compliance]
+
+    # ── 4. Privilege escalation attempt ──────────────────────────────
+    - rule: Privilege Escalation via setuid
+      desc: Process changed user ID via setuid syscall
+      condition: >
+        evt.type = setuid
+        and container
+        and evt.arg.uid = 0
+        and not proc.name in (known_setuid_binaries)
+      output: >
+        Privilege escalation attempt detected
+        (user=%user.name container=%container.name
+         proc=%proc.name image=%container.image.repository)
+      priority: CRITICAL
+      tags: [privilege-escalation, container]
+
+    # ── 5. Cryptocurrency mining detection ───────────────────────────
+    - rule: Crypto Mining Activity
+      desc: Detect common crypto mining tools
+      condition: >
+        spawned_process
+        and container
+        and proc.name in (xmrig, minerd, cryptonight, ethminer, cgminer)
+      output: >
+        Crypto miner detected in container
+        (user=%user.name container=%container.name
+         image=%container.image.repository proc=%proc.name)
+      priority: CRITICAL
+      tags: [cryptomining, container]
+
+    # ── 6. Secrets file access ────────────────────────────────────────
+    - rule: Access to Sensitive Files
+      desc: Process reading sensitive credential files
+      condition: >
+        open_read
+        and container
+        and fd.name in (/root/.aws/credentials, /root/.kube/config,
+                        /etc/shadow, /proc/*/environ)
+        and not proc.name in (known_sensitive_file_readers)
+      output: >
+        Sensitive file opened for reading in container
+        (user=%user.name container=%container.name
+         file=%fd.name proc=%proc.name)
+      priority: WARNING
+      tags: [secrets, container]
+
+    # ─── Macros / Lists ──────────────────────────────────────────────
+    - list: shell_binaries
+      items: [ash, bash, csh, ksh, sh, tcsh, zsh, dash]
+
+    - list: allowed_parent_processes
+      items: [containerd-shim, docker, kubectl-debug]
+
+    - list: allowed_shell_images
+      items: [debug, troubleshoot, alpine-debug]
+
+    - list: known_etc_writers
+      items: [adduser, useradd, groupadd, passwd]
+
+    - list: allowed_payment_egress
+      items: [stripe.com, braintreegateway.com, paypal.com]
+
+    - list: known_setuid_binaries
+      items: [su, sudo, newgrp, passwd]
+
+    - list: known_sensitive_file_readers
+      items: [aws-secrets-init, external-secrets]

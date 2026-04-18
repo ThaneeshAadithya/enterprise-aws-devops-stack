@@ -1,0 +1,131 @@
+# ─────────────────────────────────────────────
+# Chaos Engineering — LitmusChaos Experiments
+# Test resilience before production finds the gaps
+# Run quarterly or before major releases
+# ─────────────────────────────────────────────
+
+# ── 1. Pod kill — test auto-recovery ─────────────────────────────────
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: pod-kill-order-service
+  namespace: production
+spec:
+  appinfo:
+    appns: production
+    applabel: "app=order-service"
+    appkind: deployment
+
+  engineState: active
+  chaosServiceAccount: litmus-admin
+
+  experiments:
+    - name: pod-delete
+      spec:
+        components:
+          env:
+            - name: TOTAL_CHAOS_DURATION
+              value: "60"          # run for 60 seconds
+            - name: CHAOS_INTERVAL
+              value: "10"          # kill a pod every 10 seconds
+            - name: FORCE
+              value: "false"       # graceful termination
+            - name: PODS_AFFECTED_PERC
+              value: "33"          # kill 33% of pods at a time
+
+  # Abort chaos if SLO is breached
+  jobCleanUpPolicy: retain
+
+---
+# ── 2. Node drain — test Karpenter recovery ────────────────────────────
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: node-drain-test
+  namespace: production
+spec:
+  engineState: active
+  chaosServiceAccount: litmus-admin
+
+  experiments:
+    - name: node-drain
+      spec:
+        components:
+          env:
+            - name: TARGET_NODE
+              value: ""            # picked randomly if empty
+            - name: TOTAL_CHAOS_DURATION
+              value: "120"         # drain for 2 minutes
+            - name: NODE_LABEL
+              value: "workload-type=general"
+
+---
+# ── 3. Network latency — test circuit breakers ────────────────────────
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: network-latency-payment
+  namespace: production
+spec:
+  appinfo:
+    appns: production
+    applabel: "app=payment-service"
+    appkind: deployment
+
+  engineState: active
+  chaosServiceAccount: litmus-admin
+
+  experiments:
+    - name: pod-network-latency
+      spec:
+        components:
+          env:
+            - name: TOTAL_CHAOS_DURATION
+              value: "120"
+            - name: NETWORK_INTERFACE
+              value: eth0
+            - name: LATENCY
+              value: "2000"        # inject 2 second latency
+            - name: JITTER
+              value: "500"         # ±500ms jitter
+            - name: PODS_AFFECTED_PERC
+              value: "50"
+
+---
+# ── 4. CPU stress — test HPA + Karpenter response ─────────────────────
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: cpu-stress-test
+  namespace: production
+spec:
+  appinfo:
+    appns: production
+    applabel: "app=order-service"
+    appkind: deployment
+
+  engineState: active
+  chaosServiceAccount: litmus-admin
+
+  experiments:
+    - name: pod-cpu-hog
+      spec:
+        components:
+          env:
+            - name: TOTAL_CHAOS_DURATION
+              value: "180"         # 3 minutes CPU stress
+            - name: CPU_CORES
+              value: "2"           # stress 2 CPU cores per pod
+            - name: PODS_AFFECTED_PERC
+              value: "50"
+
+---
+# ── 5. ChaosResult — check experiment outcome ─────────────────────────
+# After running, check results:
+#   kubectl get chaosresult -n production
+#   kubectl describe chaosresult pod-kill-order-service-pod-delete -n production
+#
+# Verdicts:
+#   Pass   = service recovered within SLO
+#   Fail   = SLO breached — fix and re-run
+#   Awaited = experiment still running

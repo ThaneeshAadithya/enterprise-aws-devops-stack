@@ -1,0 +1,180 @@
+# ─────────────────────────────────────────────
+# Alertmanager — Alert Routing
+# PagerDuty for critical, Slack for warning
+# ─────────────────────────────────────────────
+global:
+  resolve_timeout: 5m
+  slack_api_url: "${SLACK_WEBHOOK_URL}"
+
+route:
+  receiver: default
+  group_by: [alertname, cluster, service, namespace]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+
+  routes:
+    # Critical → PagerDuty immediately
+    - matchers:
+        - severity="critical"
+      receiver: pagerduty
+      continue: true         # also send to Slack
+
+    # Payment team alerts → dedicated channel
+    - matchers:
+        - team="payments"
+      receiver: slack-payments
+      group_wait: 10s        # faster grouping for payment alerts
+
+    # Platform/infra alerts
+    - matchers:
+        - team="platform"
+      receiver: slack-platform
+
+    # Warnings only during business hours
+    - matchers:
+        - severity="warning"
+      receiver: slack-general
+      active_time_intervals:
+        - business-hours
+
+receivers:
+  - name: default
+    slack_configs:
+      - channel: "#alerts-general"
+        title: "{{ .GroupLabels.alertname }}"
+        text: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+
+  - name: pagerduty
+    pagerduty_configs:
+      - service_key: "${PAGERDUTY_SERVICE_KEY}"
+        severity: "{{ .CommonLabels.severity }}"
+        description: "{{ .GroupLabels.alertname }} — {{ .CommonAnnotations.summary }}"
+
+  - name: slack-payments
+    slack_configs:
+      - channel: "#alerts-payments"
+        title: "🚨 {{ .GroupLabels.alertname }}"
+        text: |
+          *Service:* {{ .GroupLabels.service }}
+          *Summary:* {{ range .Alerts }}{{ .Annotations.summary }}{{ end }}
+          *Runbook:* {{ range .Alerts }}{{ .Annotations.runbook_url }}{{ end }}
+
+  - name: slack-platform
+    slack_configs:
+      - channel: "#alerts-platform"
+        title: "⚠️ {{ .GroupLabels.alertname }}"
+        text: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+
+  - name: slack-general
+    slack_configs:
+      - channel: "#alerts-general"
+        title: "{{ .GroupLabels.alertname }}"
+        text: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+
+time_intervals:
+  - name: business-hours
+    time_intervals:
+      - weekdays: ["monday:friday"]
+        times:
+          - start_time: "09:00"
+            end_time: "21:00"
+
+---
+# ─────────────────────────────────────────────
+# SLO-Based Alert Rules (burn-rate alerting)
+# Alert on error budget burn, not raw thresholds
+# ─────────────────────────────────────────────
+groups:
+  - name: slo-alerts
+    interval: 1m
+    rules:
+      # Fast burn: losing error budget at 14.4× — page immediately
+      - alert: HighErrorBudgetBurnRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total[1h]))
+          ) > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Error budget burning 14.4× too fast — budget exhausted in ~2 hours"
+          runbook_url: "https://runbooks.internal/slo-burn-rate"
+
+      # Slow burn: losing budget at 6× — warn
+      - alert: ModerateErrorBudgetBurnRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[6h]))
+            /
+            sum(rate(http_requests_total[6h]))
+          ) > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Error budget burning 6× faster than expected"
+
+  - name: infrastructure-alerts
+    rules:
+      # Node not ready
+      - alert: KubernetesNodeNotReady
+        expr: kube_node_status_condition{condition="Ready",status="true"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Node {{ $labels.node }} not ready for 5 minutes"
+          runbook_url: "https://runbooks.internal/node-not-ready"
+
+      # High pod restart rate
+      - alert: PodCrashLooping
+        expr: rate(kube_pod_container_status_restarts_total[15m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Pod {{ $labels.pod }} in {{ $labels.namespace }} restarting frequently"
+
+      # Karpenter can't provision nodes
+      - alert: KarpenterNodeProvisioningFailed
+        expr: increase(karpenter_nodes_terminated_total[10m]) > 5
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Karpenter failing to provision nodes — check EC2 limits and quotas"
+
+      # Disk pressure on PVCs
+      - alert: PersistentVolumeFillingUp
+        expr: |
+          kubelet_volume_stats_available_bytes
+          /
+          kubelet_volume_stats_capacity_bytes < 0.15
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PVC {{ $labels.persistentvolumeclaim }} is {{ printf \"%.0f\" (100 - $value * 100) }}% full"
+
+  - name: argo-rollout-alerts
+    rules:
+      # Alert when a canary rollout is degraded
+      - alert: ArgoCDRolloutDegraded
+        expr: rollout_info{phase="Degraded"} == 1
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Rollout {{ $labels.name }} degraded — auto-rollback may have triggered"
+          runbook_url: "https://runbooks.internal/rollout-degraded"

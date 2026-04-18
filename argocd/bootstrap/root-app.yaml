@@ -1,0 +1,130 @@
+# ─────────────────────────────────────────────
+# ArgoCD Bootstrap — App of Apps
+# One root application manages all others
+# ─────────────────────────────────────────────
+
+# ── Root Application (manages all service Applications) ───────────────
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  source:
+    repoURL: https://github.com/my-org/gitops-repo
+    path: argocd/applications
+    targetRevision: main
+  syncPolicy:
+    automated:
+      prune: true        # delete resources removed from Git
+      selfHeal: true     # revert manual kubectl edits automatically
+    syncOptions:
+      - CreateNamespace=true
+
+---
+# ── ApplicationSet — generates one Application per microservice ────────
+# No need to write 30 Application YAMLs by hand
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: all-services
+  namespace: argocd
+spec:
+  generators:
+    - git:
+        repoURL: https://github.com/my-org/gitops-repo
+        revision: main
+        directories:
+          - path: "environments/prod/*"    # one Application per subdirectory
+
+  template:
+    metadata:
+      name: "{{path.basename}}"
+      annotations:
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: "#alerts-deployments"
+        notifications.argoproj.io/subscribe.on-health-degraded.slack: "#alerts-deployments"
+    spec:
+      project: production
+      source:
+        repoURL: https://github.com/my-org/gitops-repo
+        targetRevision: main
+        path: "{{path}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: production
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        retry:
+          limit: 5
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 3m
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - RespectIgnoreDifferences=true
+
+---
+# ── ArgoCD Project — RBAC for production ──────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: production
+  namespace: argocd
+spec:
+  description: "Production microservices"
+
+  sourceRepos:
+    - "https://github.com/my-org/gitops-repo"
+    - "https://github.com/my-org/*"
+
+  destinations:
+    - namespace: production
+      server: https://kubernetes.default.svc
+    - namespace: "production-*"
+      server: https://kubernetes.default.svc
+
+  # Deny dangerous cluster-scoped resources
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: ResourceQuota    # managed by platform team, not app teams
+
+  roles:
+    - name: developer
+      description: "App team — sync only, no delete"
+      policies:
+        - p, proj:production:developer, applications, get, production/*, allow
+        - p, proj:production:developer, applications, sync, production/*, allow
+      groups:
+        - my-org:developers
+
+    - name: platform-engineer
+      description: "Full access"
+      policies:
+        - p, proj:production:platform-engineer, applications, *, production/*, allow
+      groups:
+        - my-org:platform
+
+  syncWindows:
+    # Block prod deploys outside business hours (override requires approval)
+    - kind: deny
+      schedule: "0 22 * * *"    # from 10 PM
+      duration: 9h               # until 7 AM
+      applications:
+        - "*"
+      namespaces:
+        - production
+      manualSync: false          # even manual syncs blocked

@@ -1,0 +1,163 @@
+# ─────────────────────────────────────────────
+# Argo Rollouts — Progressive Delivery
+# Canary with automated metric analysis
+# ─────────────────────────────────────────────
+
+# ── 1. Rollout — canary with Istio traffic shifting ───────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: user-service
+  namespace: production
+spec:
+  replicas: 10
+  selector:
+    matchLabels:
+      app: user-service
+  template:
+    metadata:
+      labels:
+        app: user-service
+    spec:
+      containers:
+        - name: user-service
+          image: 123456789.dkr.ecr.us-east-1.amazonaws.com/user-service:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+
+  strategy:
+    canary:
+      canaryService: user-service-canary
+      stableService: user-service-stable
+      trafficRouting:
+        istio:
+          virtualService:
+            name: user-service
+            routes:
+              - primary
+
+      # ── Canary steps ───────────────────────────────────────────────
+      steps:
+        - setWeight: 5           # 5% to canary
+        - pause: { duration: 2m }
+        - analysis:
+            templates:
+              - templateName: success-rate-check
+        - setWeight: 25
+        - pause: { duration: 5m }
+        - analysis:
+            templates:
+              - templateName: success-rate-check
+              - templateName: latency-check
+        - setWeight: 50
+        - pause: { duration: 5m }
+        - setWeight: 100         # full rollout
+
+      autoPromotionEnabled: false    # require manual approval at 100%
+
+---
+# ── 2. AnalysisTemplate — success rate check ──────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: success-rate-check
+  namespace: production
+spec:
+  metrics:
+    - name: success-rate
+      interval: 1m
+      count: 3
+      successCondition: result[0] >= 0.99    # 99% success rate required
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.observability.svc:9090
+          query: |
+            sum(rate(http_requests_total{
+              service="user-service",
+              status!~"5..",
+              version="canary"
+            }[2m]))
+            /
+            sum(rate(http_requests_total{
+              service="user-service",
+              version="canary"
+            }[2m]))
+
+---
+# ── 3. AnalysisTemplate — p99 latency check ───────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: latency-check
+  namespace: production
+spec:
+  metrics:
+    - name: p99-latency
+      interval: 1m
+      count: 3
+      successCondition: result[0] <= 500     # p99 must be <= 500ms
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.observability.svc:9090
+          query: |
+            histogram_quantile(0.99,
+              sum(rate(http_request_duration_ms_bucket{
+                service="user-service",
+                version="canary"
+              }[2m])) by (le)
+            )
+
+---
+# ── 4. Blue-Green Rollout (for critical services like payment) ─────────
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: payment-service
+  namespace: production
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: payment-service
+  template:
+    metadata:
+      labels:
+        app: payment-service
+    spec:
+      containers:
+        - name: payment-service
+          image: 123456789.dkr.ecr.us-east-1.amazonaws.com/payment-service:latest
+          ports:
+            - containerPort: 8080
+
+  strategy:
+    blueGreen:
+      activeService: payment-service-active
+      previewService: payment-service-preview
+      autoPromotionEnabled: false       # always manual promote for payment
+      scaleDownDelaySeconds: 300        # keep old version up 5 min after promote
+      prePromotionAnalysis:
+        templates:
+          - templateName: success-rate-check
+          - templateName: latency-check
